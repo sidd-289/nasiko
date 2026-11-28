@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use nasiko_evals::gate::{self, GateRuns, GateVerdict, RunOutcome};
-use nasiko_evals::spec::{self, EXIT_BUILD, EXIT_MODEL_PATCH, EXIT_TEST_PATCH, EnvSpec};
+use nasiko_evals::spec::{self, EXIT_BUILD, EXIT_MODEL_PATCH, EXIT_TEST_PATCH, EnvSpec, Language};
 use nasiko_evals::{TaskInstance, TaskStatus, diff, images, testlog};
 use nasiko_runtime::{BatchFile, BatchJob, BatchLimits, BatchNetwork, BatchOutcome, BatchRunner};
 use serde_json::json;
@@ -42,7 +42,7 @@ pub async fn run(state: &AppState, job: &Job) -> Result<()> {
         Ok(forge) => forge,
         Err(refusal) => bail!("the repository cannot be read: {}", refusal.code()),
     };
-    let Some(scope) = test_scope(&forge, &task).await? else {
+    let Some(scope) = test_scope(&forge, &spec, &task).await? else {
         task.x_nasiko.status = TaskStatus::Rejected;
         task.x_nasiko.reject_reason =
             Some("build: no Cargo package owns the task's files, so it has no tests to run".into());
@@ -59,17 +59,25 @@ pub async fn run(state: &AppState, job: &Job) -> Result<()> {
     let label = format!("eval-gate-{}", row.id);
     let mut logs = Vec::new();
     let gate_run = |setup: Setup, n: u32| {
-        let (state, task, spec, label) = (state, &task, &spec, label.clone());
+        let (state, spec, label) = (state, &spec, label.clone());
+        let mut run_task = task.clone();
         async move {
+            run_task.eval_script = spec::gate_eval_script(
+                spec,
+                matches!(setup, Setup::Pristine),
+                &run_task.test_patch,
+                &run_task.x_nasiko.test_scope,
+                &run_task.eval_script,
+            )?;
             let (model, tests) = match setup {
                 Setup::Pristine => ("", ""),
-                Setup::Before => ("", task.test_patch.as_str()),
-                Setup::After => (task.patch.as_str(), task.test_patch.as_str()),
+                Setup::Before => ("", run_task.test_patch.as_str()),
+                Setup::After => (run_task.patch.as_str(), run_task.test_patch.as_str()),
             };
             let name = format!("{label}-{}-{n}", setup.name());
             let outcome = test_run(
                 state.batch_runner.as_ref(),
-                task,
+                &run_task,
                 spec,
                 &name,
                 &label,
@@ -119,9 +127,20 @@ pub async fn run(state: &AppState, job: &Job) -> Result<()> {
     Ok(())
 }
 
-/// The task's test scope, from the Cargo packages owning the files the fix and its tests change
-/// ([`spec::task_test_scope`]); `None` when no package owns them.
-async fn test_scope(forge: &Forge, task: &TaskInstance) -> Result<Option<Vec<String>>> {
+/// The task's test scope: Cargo package/target scope for Rust (`None` when no package owns
+/// the task's files), or pytest test scope for Python.
+async fn test_scope(
+    forge: &Forge,
+    spec: &EnvSpec,
+    task: &TaskInstance,
+) -> Result<Option<Vec<String>>> {
+    match spec.language {
+        Language::Rust => rust_test_scope(forge, task).await,
+        Language::Python => Ok(Some(spec::python_test_scope(&task.test_patch)?)),
+    }
+}
+
+async fn rust_test_scope(forge: &Forge, task: &TaskInstance) -> Result<Option<Vec<String>>> {
     let mut files = Vec::new();
     for (text, in_tests) in [(&task.patch, false), (&task.test_patch, true)] {
         for file in diff::parse_unified(text)? {
@@ -294,5 +313,40 @@ mod tests {
             .map(|e| e.unwrap().path().unwrap().display().to_string())
             .collect();
         assert_eq!(names, vec!["Dockerfile", "source.tar"]);
+    }
+
+    #[test]
+    fn python_collection_failure_maps_exit_build_to_unbuilt() {
+        let spec = spec::propose("o/py", &["pyproject.toml".into()], None).expect("python");
+        let outcome = BatchOutcome {
+            exit_code: Some(EXIT_BUILD),
+            stopped: None,
+            logs: "ERROR collecting tests/test_app.py\n".into(),
+            outputs: Default::default(),
+            wall: Duration::from_secs(1),
+        };
+        let run = read_gate_run(Setup::Before, &outcome, &spec).expect("reads");
+        assert!(!run.built);
+        assert_eq!(
+            spec::python_test_scope(
+                "diff --git a/tests/test_app.py b/tests/test_app.py\n--- a/tests/test_app.py\n+++ b/tests/test_app.py\n@@ -1 +1 @@\n+pass\n"
+            )
+            .unwrap(),
+            vec!["tests/test_app.py"]
+        );
+    }
+
+    #[test]
+    fn python_pristine_gate_excludes_newly_added_tests() {
+        let spec = spec::propose("o/py", &["pyproject.toml".into()], None).expect("python");
+        let test_patch = "diff --git a/tests/test_new.py b/tests/test_new.py\nnew file mode 100644\n--- /dev/null\n+++ b/tests/test_new.py\n@@ -0,0 +1 @@\n+def test_n(): pass\n";
+        let scope = spec::python_test_scope(test_patch).unwrap();
+        let default = spec::eval_script(&spec, &scope);
+
+        let pristine = spec::gate_eval_script(&spec, true, test_patch, &scope, &default).unwrap();
+        assert!(pristine.contains("pytest --collect-only -q . || exit 12"));
+
+        let before = spec::gate_eval_script(&spec, false, test_patch, &scope, &default).unwrap();
+        assert!(before.contains("pytest --collect-only -q tests/test_new.py || exit 12"));
     }
 }
